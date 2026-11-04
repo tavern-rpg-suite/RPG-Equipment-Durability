@@ -296,3 +296,16 @@
 #rpg-eq-body .eqd.eqd-redraw .eqd-photo.graded.g2 .eqd-inner { animation: eqd-glow 2.6s ease-in-out infinite; }
 #rpg-eq-body .eqd.eqd-redraw .eqd-photo.graded.g3 .eqd-inner { animation: eqd-glow 2.1s ease-in-out infinite; }
 #rpg-eq-body .eqd.eqd-redraw .eqd-photo.graded.g4 .eqd-inner { animation: eqd-glow 1.6s ease-in-out infinite; }
+
+/* settings in framed groups, as in RPG Vitals */
+.rpg-eq-settings .tsx-frame { margin: 8px 0; border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, .15)); border-radius: 8px; padding: 8px 10px 10px; background: rgba(0, 0, 0, .12); }
+.rpg-eq-settings .tsx-frame > h4.tsx-framehead { margin: 0 0 6px; padding: 0; font-size: 1em; font-weight: 700; opacity: .92; border: 0; }
+.rpg-eq-settings .tsx-frame > *:last-child { margin-bottom: 0; }
+
+/* a drawer inside the settings, framed like the groups around it */
+.rpg-eq-settings .tsx-subframe { margin: 8px 0; border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, .15)); border-radius: 8px; background: rgba(0, 0, 0, .12); }
+.rpg-eq-settings .tsx-subframe > .inline-drawer-header { background: none !important; border: 0 !important; box-shadow: none; padding: 8px 10px !important; margin: 0 !important; min-height: 0; border-radius: 8px; }
+.rpg-eq-settings .tsx-subframe > .inline-drawer-header b, .rpg-eq-settings .tsx-subframe > .inline-drawer-header span { font-weight: 700; }
+.rpg-eq-settings .tsx-subframe > .inline-drawer-header .inline-drawer-icon { font-size: 1em; opacity: .65; }
+.rpg-eq-settings .tsx-subframe > .inline-drawer-content { padding: 0 10px 10px; }
+.rpg-eq-settings .tsx-subframe .tsx-frame { background: rgba(0, 0, 0, .08); }

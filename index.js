@@ -50,6 +50,7 @@ const defaultSettings = {
     injectStats: true,
     autoWear: false,
     injectDepth: 1,
+    inChat: false,          // off: the note goes to the top of the prompt, as always; on: into the chat at the depth (a local model then re-reads only the end)
     aiCheckEquip: true,
     chatStates: {},
     chatStamps: {}   // chatId -> last-used timestamp, lets stale states be pruned
@@ -81,6 +82,10 @@ let state = null;
 let editMode = false;
 let pendingSlot = null;
 let detailSlot = null;
+let turnEpoch = 0;          // bumped whenever the state is moved by a swipe; a wear analysis of an older variant then drops its result
+let turnInFlight = null;    // { id, key } of the variant being analysed now
+let turnMsgRef = null;      // the chat message state.turn belongs to (by object, so deleting an EARLIER message is told apart)
+let turnPending = false;    // a swipe asked for a new variant; if the generation stops, the old one's result comes back
 
 function genId() { return Math.random().toString(36).substr(2, 9); }
 
@@ -132,7 +137,7 @@ const I18N = {
         set_title: 'RPG Equipment (Outfit & Durability)', set_enable: 'Enable Equipment',
         set_api: 'API Settings', set_logic: 'Durability',
         set_decay_every: 'Durability drops every (messages):', set_decay_amount: 'Durability lost each time:',
-        set_patch: 'Field-patch success chance (%):', set_depth: 'Context injection depth:',
+        set_patch: 'Field-patch success chance (%):', set_depth: 'Context injection depth:', set_inchat: 'Insert in chat', set_depth_off: 'Works with "Insert in chat"',
         set_patchwear: 'Max durability lost per field-patch:', set_patchlimit: 'Field patches per item (successful):', set_affecthp: 'Armor reduces incoming damage (HP)', set_injectstats: 'Add armor/weapon stats to the prompt', set_autowear: 'AI wears gear from the story (damages the item the scene hits)', set_startbroken: 'New gear starts broken (needs repair)', wear_changed: 'Wear:',
         set_lang: 'Language:', set_url: 'URL', set_key: 'API Key', set_model: 'Model'
     },
@@ -168,7 +173,7 @@ const I18N = {
         set_title: 'RPG Equipment (экипировка и прочность)', set_enable: 'Включить экипировку',
         set_api: 'Настройки API', set_logic: 'Прочность',
         set_decay_every: 'Прочность падает каждые (сообщений):', set_decay_amount: 'Сколько прочности теряется за раз:',
-        set_patch: 'Шанс успеха заплатки (%):', set_depth: 'Глубина вставки в контекст:',
+        set_patch: 'Шанс успеха заплатки (%):', set_depth: 'Глубина вставки в контекст:', set_inchat: 'Вставлять в чат', set_depth_off: 'Работает с «Вставлять в чат»',
         set_patchwear: 'Потеря макс. прочности за заплатку:', set_patchlimit: 'Заплаток на вещь (удачных):', set_affecthp: 'Броня снижает входящий урон (HP)', set_injectstats: 'Добавлять статы брони/оружия в подсказку', set_autowear: 'ИИ изнашивает экипировку по сюжету (снимает с той вещи, что задело)', set_startbroken: 'Новая экипировка появляется сломанной (нужен ремонт)', wear_changed: 'Износ:',
         set_lang: 'Язык:', set_url: 'URL', set_key: 'API-ключ', set_model: 'Модель'
     }
@@ -250,6 +255,7 @@ function loadState(explicitId) {
     const chatId = explicitId || pendingChatId || getContext().chatId;
     if (!chatId) { currentChatId = null; pendingChatId = null; stateReady = false; state = freshState(); return; }
     currentChatId = chatId; pendingChatId = null; stateReady = true;
+    turnMsgRef = null; turnInFlight = null; turnPending = false;
     if (!settings.chatStamps) settings.chatStamps = {};
     settings.chatStamps[chatId] = Date.now();   // touch: keeps this chat's state from being pruned
 
@@ -276,6 +282,7 @@ function loadState(explicitId) {
         settings.chatStates[chatId] = state;
         if (restored) { saveSettings(true); toastr.success(t('toast_restored')); }
     }
+    if (state.turn) { const m = (getContext().chat || [])[state.turn.id]; turnMsgRef = m && !m.is_user && !m.is_system ? m : null; }
 }
 
 function saveState(immediate = true) {
@@ -293,7 +300,7 @@ function saveState(immediate = true) {
         if (chat && chat.length > 0) {
             const lastMsg = chat[chat.length - 1];
             if (!lastMsg.extra) lastMsg.extra = {};
-            lastMsg.extra.rpg_equipment_checkpoint = cloneState(state);
+            lastMsg.extra.rpg_equipment_checkpoint = bareState(state);
             saveChatDebounced();
         }
     } catch (e) { console.error('[Equipment] checkpoint save failed:', e); }
@@ -474,18 +481,147 @@ function decayTick(messageId) {
     if (broke) toastr.warning(t('toast_broke', { name: escapeHtml(broke) }) + (dropped ? ' ' + t('toast_gradedrop') : ''));
 }
 
-// A bot turn's wear (decay tick + AI narrative wear) must apply EXACTLY ONCE per message.
-// Swiping/regenerating re-fires MESSAGE_RECEIVED for the same message, which used to
-// advance the decay counter and re-run the wear analysis again (double damage).
-// Same per-message marker pattern as RPG-Vitals.
+// A bot turn's wear (decay tick + AI narrative wear) must apply EXACTLY ONCE — and for the variant on
+// screen. Swiping, regenerating or continuing the last reply re-fires MESSAGE_RECEIVED for the same
+// message. The state from just before that reply is kept (state.turn), so a new variant is worn from it
+// instead of on top of the old variant's wear, and each variant's result is kept in its own swipe
+// (message.extra is per swipe), so swiping back shows it again without a new request. What was done by
+// hand meanwhile (a piece put on, a repair) stays. Same pattern as RPG-Vitals.
+function bareState(s) { const c = cloneState(s); delete c.turn; return c; }
+function mesKey(msg) {
+    const m = String(msg && msg.mes || '');
+    let h = 0; for (let i = 0; i < m.length; i++) h = (h * 31 + m.charCodeAt(i)) | 0;
+    return `${typeof msg.swipe_id === 'number' ? msg.swipe_id : 0}:${m.length}:${h}`;
+}
+// What changed from `from` to `to`, laid over `cur`: a swipe moves only what the reply changed, and
+// keeps what was done by hand meanwhile (a piece put on or taken off, a repair, a patch).
+// Numbers move by the difference; lists of things with an id gain and lose those things; the rest takes `to`.
+function rebase(cur, from, to) {
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    const copy = x => (x && typeof x === 'object') ? JSON.parse(JSON.stringify(x)) : x;
+    if (same(from, to)) return cur;
+    if (typeof cur === 'number' && typeof from === 'number' && typeof to === 'number') return cur + (to - from);
+    const isObj = x => !!x && typeof x === 'object' && !Array.isArray(x);
+    const idOf = x => isObj(x) ? (x.id != null ? 'i:' + x.id : (x.name != null ? 'n:' + x.name : null)) : null;
+    if (Array.isArray(cur) && Array.isArray(from) && Array.isArray(to) && [...from, ...to].every(x => idOf(x) != null)) {
+        const F = new Map(from.map(x => [idOf(x), x])), T = new Map(to.map(x => [idOf(x), x]));
+        let out = cur.filter(x => { const k = idOf(x); return !(k != null && F.has(k) && !T.has(k)); });
+        out = out.map(x => { const k = idOf(x); return (k != null && F.has(k) && T.has(k)) ? rebase(x, F.get(k), T.get(k)) : x; });
+        for (const [k, x] of T) if (!F.has(k) && !out.some(y => idOf(y) === k)) out.push(copy(x));
+        return out;
+    }
+    if (isObj(cur) && isObj(from) && isObj(to)) {
+        if (cur.id != null && from.id != null && cur.id !== from.id) return cur;   // a different thing there now: not the reply's to change
+        const out = { ...cur };
+        for (const k of new Set([...Object.keys(from), ...Object.keys(to)])) {
+            if (!(k in to)) { delete out[k]; continue; }
+            if (!(k in from) || !(k in cur)) { if (!(k in from) || !same(from[k], to[k])) out[k] = copy(to[k]); continue; }
+            if (!same(from[k], to[k])) out[k] = rebase(cur[k], from[k], to[k]);
+        }
+        return out;
+    }
+    return copy(to);
+}
+function clampEquip(s) {
+    for (const sl of SLOTS) {
+        const it = s.slots[sl]; if (!it) continue;
+        if (typeof it.max === 'number' && it.max < 1) it.max = 1;
+        if (typeof it.dur === 'number') it.dur = Math.max(0, Math.min(it.max || 100, Math.round(it.dur)));
+    }
+    s.msgCount = Math.max(0, Number(s.msgCount) || 0);
+    return s;
+}
+// move the state from the variant now counted to `target` (the state before the reply, or another variant's result)
+function moveTo(target) {
+    const turn = state.turn;
+    const from = turn && turn.applied ? turn.applied : bareState(state);
+    state = clampEquip(normalizeState(rebase(bareState(state), from, cloneState(target))));
+    if (turn) { turn.applied = cloneState(target); state.turn = turn; }
+    if (currentChatId) settings.chatStates[currentChatId] = state;
+    turnEpoch++;
+    saveState(false); renderPanel(); buildInjection();
+}
+function dropKept(msg) {
+    if (msg.extra) delete msg.extra.rpg_eq_after;
+    if (Array.isArray(msg.swipe_info)) msg.swipe_info.forEach(si => { if (si && si.extra) delete si.extra.rpg_eq_after; });
+}
+function keepVariantResult(id, key) {
+    const msg = getContext().chat[id];
+    if (!msg || !state || !state.turn || state.turn.id !== id || mesKey(msg) !== key) return;
+    const after = { key, state: bareState(state) };
+    state.turn.applied = cloneState(after.state);
+    if (!msg.extra) msg.extra = {};
+    msg.extra.rpg_eq_after = after;
+    const si = Array.isArray(msg.swipe_info) ? msg.swipe_info[msg.swipe_id] : null;
+    if (si && typeof si === 'object') { if (!si.extra) si.extra = {}; si.extra.rpg_eq_after = cloneState(after); }
+    saveState(false);
+}
+// armour worn by RPG Vitals' reading of the same reply, after this module already kept its result: it is part of the variant
+function absorbIntoVariant() {
+    if (!state || !state.turn || !state.turn.applied || !turnMsgRef) return;
+    const msg = turnMsgRef; const kept = msg.extra && msg.extra.rpg_eq_after;
+    if (!kept || kept.key !== mesKey(msg)) return;
+    keepVariantResult(state.turn.id, kept.key);
+}
 function onBotMessage(id) {
     syncChat();   // wear must apply to the chat the message actually belongs to
     const msg = getContext().chat[id];
-    if (!msg || msg.is_user || msg.is_system) return;
-    if (msg.rpg_eq_done === true) return;   // already handled — this fire is a swipe / regen
-    msg.rpg_eq_done = true;                 // mark up-front so re-entrant fires are ignored too
+    if (!msg || msg.is_user || msg.is_system || !state) return;
+    const key = mesKey(msg);
+    if (turnInFlight && turnInFlight.id === id && turnInFlight.key === key) return;   // a re-entrant fire of the same variant
+    const kept = msg.extra && msg.extra.rpg_eq_after;
+    turnPending = false;
+    if (state.turn && state.turn.id === id) {
+        if (kept && kept.key === key) return;                 // this variant was already counted
+        moveTo(state.turn.before);                            // a new variant / regeneration / continuation: from before the reply
+    } else {
+        if (msg.rpg_eq_done === true || (kept && kept.key === key)) return;   // an older reply, already counted
+        if (turnMsgRef && turnMsgRef !== msg) dropKept(turnMsgRef);        // the previous reply can no longer be swiped
+        state.turn = { id, before: bareState(state), applied: null };
+        turnMsgRef = msg;
+    }
+    msg.rpg_eq_done = true;
+    turnInFlight = { id, key };
+    const ep = turnEpoch;
     decayTick(id);
-    analyzeWear(id);
+    if (state.turn) state.turn.applied = bareState(state);   // the tick is this variant's; the wear reading adds to it when kept
+    Promise.resolve(analyzeWear(id)).catch(() => {}).finally(() => {
+        if (turnInFlight && turnInFlight.id === id && turnInFlight.key === key) turnInFlight = null;
+        if (ep === turnEpoch) keepVariantResult(id, key);
+    });
+}
+// Swiping the last reply. To a variant already counted: its result. To a new one (about to be generated):
+// back to before the reply, so the generation sees the gear as the reply found it.
+function onSwiped(id) {
+    syncChat();
+    const msg = getContext().chat[id];
+    if (!msg || msg.is_user || msg.is_system || !state || !state.turn || state.turn.id !== id) return;
+    turnInFlight = null;
+    const kept = msg.extra && msg.extra.rpg_eq_after;
+    const generating = !Array.isArray(msg.swipes) || msg.swipe_id >= msg.swipes.length;
+    if (!generating && kept && kept.key === mesKey(msg) && kept.state) { moveTo(kept.state); return; }
+    moveTo(state.turn.before);
+    turnPending = generating;
+    if (!generating) onBotMessage(id);   // an older variant with no kept result: count it now
+}
+function onGenerationDone() {
+    if (!turnPending) return;
+    turnPending = false;
+    if (!state || !state.turn) return;
+    const msg = getContext().chat[state.turn.id];
+    const kept = msg && msg.extra && msg.extra.rpg_eq_after;
+    if (msg && msg === turnMsgRef && kept && kept.state && kept.key === mesKey(msg)) moveTo(kept.state);
+}
+// The last reply deleted (or removed by "Regenerate"): its wear goes with it.
+function onDeleted(len) {
+    if (!state || !state.turn || !ownsChat(currentChatId)) return;
+    const chat = getContext().chat || [];
+    const at = turnMsgRef ? chat.indexOf(turnMsgRef) : -1;
+    if (at >= 0) { state.turn.id = at; saveState(false); return; }   // an earlier message went: the reply only moved up
+    if (!turnMsgRef && !(typeof len === 'number' && len <= state.turn.id)) return;   // can't tell which went: keep it
+    moveTo(state.turn.before);
+    delete state.turn; turnInFlight = null; turnMsgRef = null;
+    saveState(false);
 }
 
 async function analyzeWear(messageId) {
@@ -505,8 +641,9 @@ Be conservative: most messages damage nothing → return an empty array. React o
 ${worn.join('\n')}
 For each damaged item give its slot key and how much durability it loses (severity: a scuff/singe ~3-8, a burn/tear/cut ~12-30, severe ~40-60). Slot key must be exactly one of: head, top, bottom, boots, accessory, weapon.
 Respond strictly JSON: {"wear":[{"slot":"bottom","amount":15,"reason":"<short, in ${genLang()}>"}]}`;
+        const myEpoch = turnEpoch;
         const res = await callAI(sys, String(msg.mes).slice(0, 1600));
-        if (!ownsChat(myChat)) return;   // chat changed during the request
+        if (!ownsChat(myChat) || myEpoch !== turnEpoch) return;   // chat changed, or the reply was swiped, during the request
         if (!res || !Array.isArray(res.wear) || !res.wear.length) return;
         const notes = [];
         let broke = null;
@@ -759,9 +896,11 @@ function discardSlot(slot) {
     saveState(); renderPanel(); buildInjection();
     toastr.info(t('toast_discarded'));
 }
+// where the note goes: the top of the prompt (as always), or the chat at its depth
+function injPos() { return settings.inChat ? 1 : 2; }
 function buildInjection() {
     if (!settings.enabled || !state || settings.injectDepth < 0) {
-        setExtensionPrompt(PROMPT_KEY, '', 2, 0, false, extension_prompt_roles.SYSTEM);
+        setExtensionPrompt(PROMPT_KEY, '', injPos(), 0, false, extension_prompt_roles.SYSTEM);
         return;
     }
     const parts = [];
@@ -780,7 +919,7 @@ function buildInjection() {
         const tail = extra.length ? ` (${extra.join('; ')})` : '';
         text = `\n[${t('inject_wearing')} — ${parts.join('; ')}.${tail} ${t('inject_see')}.]\n`;
     }
-    setExtensionPrompt(PROMPT_KEY, text, 2, settings.injectDepth, false, extension_prompt_roles.SYSTEM);
+    setExtensionPrompt(PROMPT_KEY, text, injPos(), settings.injectDepth, false, extension_prompt_roles.SYSTEM);
 }
 
 // ---- UI ----
@@ -1125,13 +1264,48 @@ function settingsHtml() {
                 <label>${t('set_depth')}</label>
                 <input type="number" id="rpg-eq-depth" class="text_pole" min="0" style="width:55px;">
             </div>
+            <label class="checkbox_label"><input type="checkbox" id="rpg-eq-inchat"> ${t('set_inchat')}</label>
         </div>
     </div>
 </div>`;
 }
 
+
+/* The settings in framed groups, the way RPG Vitals has them: each <h4> heading and what follows it,
+   up to the next heading, go into one frame. Nothing is rebuilt — the same elements are moved, so every
+   id and every handler stays as it was. A nested drawer stands on its own; the old rulers go. */
+function frameSettings(root) {
+    if (!root) return;
+    root.querySelectorAll('.inline-drawer-content').forEach(content => {
+        if (content.dataset.framed) return;
+        content.dataset.framed = '1';
+        let box = null;
+        [...content.children].forEach(el => {
+            if (el.tagName === 'H4') {
+                box = document.createElement('div');
+                box.className = 'tsx-frame';
+                content.insertBefore(box, el);
+                el.classList.add('tsx-framehead');
+                box.appendChild(el);
+                return;
+            }
+            if (el.tagName === 'HR' && el.classList.contains('sysHR')) { el.remove(); return; }
+            // a drawer inside the settings: framed like the rest, still opening and closing
+            if (el.classList.contains('inline-drawer')) { el.classList.add('tsx-subframe'); box = null; return; }
+            // what follows a drawer, before the next heading, is not left loose between frames
+            if (!box && content.querySelector(':scope > .tsx-frame, :scope > .tsx-subframe')) {
+                box = document.createElement('div');
+                box.className = 'tsx-frame tsx-loose';
+                content.insertBefore(box, el);
+            }
+            if (box) box.appendChild(el);
+        });
+    });
+}
+
 function setupUI() {
     $('#extensions_settings').append(settingsHtml());
+    frameSettings(document.querySelector('.rpg-eq-settings'));
     $('.rpg-eq-settings .rpg-eq-toggle').on('click', function () {
         $(this).next('.inline-drawer-content').slideToggle();
         $(this).find('.inline-drawer-icon').toggleClass('down up');
@@ -1163,6 +1337,10 @@ function setupUI() {
     $('#rpg-eq-autowear').prop('checked', !!settings.autoWear).on('change', function () { settings.autoWear = this.checked; saveSettings(); });
     $('#rpg-eq-startbroken').prop('checked', settings.startBroken !== false).on('change', function () { settings.startBroken = this.checked; saveSettings(); });
     $('#rpg-eq-depth').val(settings.injectDepth).on('change', function () { settings.injectDepth = Math.max(0, parseInt($(this).val()) || 0); $(this).val(settings.injectDepth); saveSettings(); buildInjection(); });
+    // the depth only means something in the chat: at the top of the prompt SillyTavern ignores it
+    const depthLock = () => $('#rpg-eq-depth').css('opacity', settings.inChat ? '' : '0.55').attr('title', settings.inChat ? '' : t('set_depth_off'));
+    $('#rpg-eq-inchat').prop('checked', !!settings.inChat).on('change', function () { settings.inChat = this.checked; saveSettings(); depthLock(); buildInjection(); });
+    depthLock();
 }
 
 jQuery(() => {
@@ -1179,6 +1357,9 @@ jQuery(() => {
         setTimeout(() => { loadState(pendingChatId || getContext().chatId); editMode = false; pendingSlot = null; renderButton(); renderPanel(); buildInjection(); }, 100);
     });
     eventSource.on(event_types.MESSAGE_RECEIVED, (id) => onBotMessage(id));
+    if (event_types.MESSAGE_SWIPED) eventSource.on(event_types.MESSAGE_SWIPED, (id) => onSwiped(id));
+    if (event_types.MESSAGE_DELETED) eventSource.on(event_types.MESSAGE_DELETED, (len) => onDeleted(len));
+    ['GENERATION_STOPPED', 'GENERATION_ENDED'].forEach(k => { if (event_types[k]) eventSource.on(event_types[k], () => onGenerationDone()); });
 });
 
 // ============================================================
@@ -1239,5 +1420,5 @@ window.RPG.equipment = {
     affectsHp: () => !!settings.affectHp,
     defense: () => { syncChat(); return totalDefense(); },
     attack: () => { syncChat(); const w = weaponInfo(); return w ? w.atk : 0; },
-    wearArmor: (raw) => { syncChat(); return combatWearArmor(raw); }
+    wearArmor: (raw) => { syncChat(); const r = combatWearArmor(raw); absorbIntoVariant(); return r; }
 };
