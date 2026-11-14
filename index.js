@@ -52,6 +52,8 @@ const defaultSettings = {
     injectDepth: 1,
     inChat: false,          // off: the note goes to the top of the prompt, as always; on: into the chat at the depth (a local model then re-reads only the end)
     aiCheckEquip: true,
+    trialOutfit: false,     // on: a dungeon of the Map puts the combat outfit on, and the old one back after
+    outfitNote: false,      // on: changing outfits writes a short line into the chat
     chatStates: {},
     chatStamps: {}   // chatId -> last-used timestamp, lets stale states be pruned
 };
@@ -101,6 +103,73 @@ function aiName(x, fallback = null, maxLen = 60) {
 function escapeHtml(x) {
     return String(x ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
+/* What small local models get wrong in a JSON answer, put right before it is read:
+   quotes inside a text, line breaks inside a text, // comments, a missing comma.
+   Only the punctuation is touched, never the words. Shared by both engines. */
+function repairModelJson(src) {
+    const t0 = String(src || '');
+    let out = '', inS = false, q = '"', isKey = false, k = 0;
+    const stack = [];   // the open { and [ around
+    const nextSolid = j => { while (j < t0.length && /\s/.test(t0[j])) j++; return j; };
+    for (; k < t0.length; k++) {
+        const c = t0[k];
+        if (inS) {
+            if (c === '\\') { if (t0[k + 1] === "'") out += "'"; else out += c + (t0[k + 1] ?? ''); k++; continue; }
+            if (c === '"' && q === "'") { out += '\\"'; continue; }                 // 'say "no"' -> "say \"no\""
+            if (isKey && (c === ':' || c === '\n')) { inS = false; out += '"' + (c === ':' ? ':' : '\n'); continue; }   // "fatigue: 5  -> "fatigue": 5
+            if (c === q) {
+                const j = nextSolid(k + 1), d = t0[j];
+                // a real closing quote is followed by , : } ] or the end; a quote then a new line then "..." is a missing comma
+                const after = d === ',' || d === ':' ? t0[nextSolid(j + 1)] : '';
+                const ends = j >= t0.length || '}]'.includes(d)
+                    || (d === ',' && (after === undefined || '"\'{[}]/'.includes(after)))           // "...", "next"  — not  "a "ghost", it walks"
+                    || (d === ':' && (after === undefined || /["'{\[\d\-tfn]/.test(after)))
+                    || (d === '"' && /[\r\n]/.test(t0.slice(k + 1, j)));
+                if (ends) { inS = false; out += '"'; }
+                else out += q === '"' ? '\\"' : "'";
+                continue;
+            }
+            if (c === '\n') { out += '\\n'; continue; }
+            if (c === '\r') continue;
+            if (c === '\t') { out += ' '; continue; }
+            out += c; continue;
+        }
+        if (c === '/' && t0[k + 1] === '/') { while (k < t0.length && t0[k] !== '\n') k++; out += '\n'; continue; }
+        if (c === '/' && t0[k + 1] === '*') { const e = t0.indexOf('*/', k + 2); k = e < 0 ? t0.length : e + 1; continue; }
+        if (c === '"' || c === "'") {
+            // "a" "b", } {, ] [, 5 "b" with no comma between them
+            const prev = out.replace(/\s+$/, '').slice(-1);
+            // a name in an object (not a value, not an item of a list): "fatigue: 5 lost its closing quote
+            q = c; isKey = stack[stack.length - 1] === '{' && prev !== ':';
+            if (prev && /["}\]\w]/.test(prev) && /\s$/.test(out)) out = out.replace(/\s+$/, '') + ',' + out.match(/\s+$/)[0];   // after a text, an object, a list, a number or true/false/null
+            inS = true; out += '"'; continue;
+        }
+        if (c === '}' || c === ']') stack.pop();
+        if (c === '{' || c === '[') {
+            stack.push(c);
+            const prev = out.replace(/\s+$/, '').slice(-1);
+            if (prev && '"}]'.includes(prev)) out = out.replace(/\s+$/, '') + ',' + (out.match(/\s+$/) || [''])[0];
+        }
+        out += c;
+    }
+    return out;
+}
+// the answer of a model: the text, or (a thinking model) its reasoning, or (a completion server) "text"
+function modelAnswerText(data) {
+    const c0 = (data && data.choices && data.choices[0]) || {};
+    const m = c0.message || {};
+    return String(m.content || c0.text || m.reasoning_content || m.reasoning || '').trim();
+}
+
+// the JSON of an answer, read leniently: fences, a stray trailing comma, curly quotes, then the full repair
+function looseJson(content) {
+    let x = String(content || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '');
+    const m = x.match(/\{[\s\S]*\}/);
+    x = m ? m[0] : x;
+    try { return JSON.parse(x); } catch (e) { /* tidy and try again */ }
+    try { return JSON.parse(x.replace(/,\s*([}\]])/g, '$1').replace(/[“”]/g, '"')); } catch (e) { /* the punctuation of a local model */ }
+    return JSON.parse(repairModelJson(x).replace(/,\s*([}\]])/g, '$1'));
+}
 function genLang() { return settings.language === 'ru' ? 'Russian' : 'English'; }
 
 const I18N = {
@@ -108,12 +177,12 @@ const I18N = {
         btn_title: 'Outfit & Gear', panel_title: 'Outfit & Gear',
         slot_head: 'Head', slot_top: 'Top', slot_bottom: 'Bottom', slot_boots: 'Boots', slot_accessory: 'Accessory', slot_weapon: 'Weapon',
         empty: '(empty)', detail_hint: 'Tap a slot to manage it.', equip: 'Equip', empty_hint: 'Equip from your backpack — or turn on Edit mode to add one by hand.', close: 'Close',
-        case_no: 'CASE №', stamp_1: 'PROPERTY', stamp_2: 'INVENTORY', memo_lbl: 'FROM THE CASE FILES', subject_default: 'SUBJECT',
+        case_no: 'CASE №', case_code: '07-SV', unequip_noinv: 'Turn on the inventory module: without the backpack there is nowhere to put it.', patch_full: 'Nothing to patch: the piece is whole.', stamp_1: 'PROPERTY', stamp_2: 'INVENTORY', memo_lbl: 'FROM THE CASE FILES', subject_default: 'SUBJECT',
         dossier_hint_k: 'EVIDENCE', dossier_hint_n: 'Pick an exhibit', slot_empty_title: 'Slot not filled', slot_empty_desc: 'Nothing logged in this category yet. Pick an item and a new photo joins the file.', gm_actions: 'EDIT THE FILE',
         from_backpack: 'Wear from backpack:', pick_item: '— pick an item —', or_new: '— or add a new item —',
         unequip: 'Unequip → backpack', discard: 'Discard',
         toast_unequipped: 'Moved to backpack: {name}.', toast_discarded: 'Item discarded.',
-        set_aicheck: 'AI-check what you put on', toast_checking: 'Checking the fit...', toast_wrong_slot: "{name} can't go in the {slot} slot: {reason}", wrong_type_reason: 'wrong kind of item for that slot', save: 'Save', cancel: 'Cancel',
+        set_aicheck: 'AI-check what you put on', set_trialoutfit: 'A dungeon puts the combat outfit on (and the previous one back after)', set_outfitnote: 'Write outfit changes into the chat', cn_outfit: '*{user} changes into the “{name}” outfit.*',  toast_checking: 'Checking the fit...', toast_wrong_slot: "{name} can't go in the {slot} slot: {reason}", wrong_type_reason: 'wrong kind of item for that slot', save: 'Save', cancel: 'Cancel',
         name_ph: 'Item name', desc_ph: 'Short description (optional)', max_ph: 'Max', dur_ph: 'Durability',
         patch: 'Patch', repair: 'Repair', remove: 'Remove',
         edit_mode: 'Edit mode', auto_outfit: 'Outfit from my description',
@@ -131,7 +200,7 @@ const I18N = {
         rep_used_up: '{item} is used up.', rep_left: '{item}: {n}% left.', rep_err: 'Repair failed — check URL / key / model.',
         stat_armor: 'Armor', stat_attack: 'Attack', grade_1: 'Worn', grade_2: 'Honed', grade_3: 'Fine', grade_4: 'Legendary',
         inject_defense: 'Armor rating ~{def}', inject_weapon: 'wielding {name} (attack {atk})', inject_unarmed: 'unarmed',
-        toast_outfit_gen: 'AI is putting together an outfit...', toast_outfit_done: 'Outfit generated!',
+        toast_outfit_gen: 'AI is putting together an outfit...', toast_outfit_done: 'Outfit generated!', toast_outfit_moved: 'To the backpack: {list}.', discard_sure: 'Discard for good?', set_day: 'Everyday', set_fight: 'Combat', set_sleep: 'Sleep', set_new: 'Outfit {n}', set_add: 'New outfit', set_worn: 'Now wearing: {name}.', set_lbl: 'OUTFIT', set_rename: 'Outfit name', set_del: 'Delete outfit', set_del_sure: 'Delete for good?', set_deleted: 'Outfit deleted.', set_del_noinv: 'This outfit still has things on it, and without the inventory module there is nowhere to put them.', set_max: 'Six outfits at most.',
         toast_outfit_err: 'Could not generate an outfit — check URL / key / model.', toast_outfit_nodesc: 'No persona description found — fill your Persona description first.', toast_gradedrop: 'The grade dropped a tier.',
         toast_need_name: 'Enter an item name.',
         set_title: 'RPG Equipment (Outfit & Durability)', set_enable: 'Enable Equipment',
@@ -145,17 +214,18 @@ const I18N = {
         btn_title: 'Экипировка', panel_title: 'Экипировка',
         slot_head: 'Голова', slot_top: 'Верх', slot_bottom: 'Низ', slot_boots: 'Обувь', slot_accessory: 'Аксессуар', slot_weapon: 'Оружие',
         empty: '(пусто)', detail_hint: 'Нажми на слот, чтобы управлять им.', equip: 'Надеть', empty_hint: 'Надевай из рюкзака — или включи режим редактирования, чтобы добавить вручную.', close: 'Закрыть',
-        case_no: 'ДЕЛО №', stamp_1: 'ОПИСЬ', stamp_2: 'ИМУЩЕСТВА', memo_lbl: 'ПО МАТЕРИАЛАМ ДЕЛА', subject_default: 'СУБЪЕКТ',
+        case_no: 'ДЕЛО №', case_code: '07-СВ', unequip_noinv: 'Включи модуль инвентаря: без рюкзака снятую вещь некуда положить.', patch_full: 'Латать нечего: вещь целая.', stamp_1: 'ОПИСЬ', stamp_2: 'ИМУЩЕСТВА', memo_lbl: 'ПО МАТЕРИАЛАМ ДЕЛА', subject_default: 'СУБЪЕКТ',
         dossier_hint_k: 'УЛИКА', dossier_hint_n: 'Выбери улику', slot_empty_title: 'Слот не заполнен', slot_empty_desc: 'По этой категории в опись ничего не занесено. Подбери предмет — и в дело добавится новая фотография.', gm_actions: 'ПРАВКА ДЕЛА',
         from_backpack: 'Надеть из рюкзака:', pick_item: '— выбери предмет —', or_new: '— или добавить новый —',
         unequip: 'Снять → в рюкзак', discard: 'Выбросить',
         toast_unequipped: 'В рюкзак: {name}.', toast_discarded: 'Предмет выброшен.',
-        set_aicheck: 'Проверять надевание через ИИ', toast_checking: 'Проверяю, подходит ли...', toast_wrong_slot: 'Нельзя надеть «{name}» в слот «{slot}»: {reason}', wrong_type_reason: 'не тот тип предмета для этого слота', save: 'Сохранить', cancel: 'Отмена',
+        set_aicheck: 'Проверять надевание через ИИ', set_trialoutfit: 'Данж сам надевает боевой комплект (и возвращает прежний после)', set_outfitnote: 'Писать смену комплекта в чат', cn_outfit: '*{user} переодевается: комплект «{name}».*',  toast_checking: 'Проверяю, подходит ли...', toast_wrong_slot: 'Нельзя надеть «{name}» в слот «{slot}»: {reason}', wrong_type_reason: 'не тот тип предмета для этого слота', save: 'Сохранить', cancel: 'Отмена',
         name_ph: 'Название', desc_ph: 'Краткое описание (необязательно)', max_ph: 'Макс', dur_ph: 'Прочность',
         patch: 'Заплатка', repair: 'Починить', remove: 'Снять',
         edit_mode: 'Режим редактирования', auto_outfit: 'Наряд из моего описания',
         state_good: 'целое', state_worn: 'потёртое', state_tattered: 'ветхое', state_broken: 'СЛОМАНО',
         inject_wearing: 'Текущий наряд {{user}}', inject_see: '{{char}} это видит',
+        toast_restored: 'Экипировка восстановлена из резервной копии чата.',
         toast_equipped: 'Надето: {name}', toast_removed: 'Слот очищен.',
         toast_patch_ok: 'Заплатка держится! +{n} прочности.', toast_patch_fail: 'Заплатка не удержалась.',
         toast_patch_none: 'Вещь слишком истрепалась для новой заплатки — нужен полноценный ремонт.', patch_left: 'Осталось заплаток: {n}.',
@@ -163,11 +233,11 @@ const I18N = {
         repair_with: 'Починить предметом:', pick_material: '— выбери материал —', do_repair: 'Чинить предметом',
         no_inv_repair: 'Включи модуль инвентаря, чтобы чинить предметами.', no_materials: 'Рюкзак пуст.',
         rep_checking: 'Пробую починить...', rep_rejected: 'Нельзя починить с помощью «{item}»: {reason}',
-        rep_ok: 'Починил {gear} с помощью «{item}» (+{n}%). {reason}', rep_poor: 'Кое-как залатал «{item}» (+{n}%). {reason}',
+        rep_ok: 'Починено: {gear} с помощью «{item}» (+{n}%). {reason}', rep_poor: 'Кое-как залатано с помощью «{item}» (+{n}%). {reason}',
         rep_used_up: '«{item}» израсходован.', rep_left: '«{item}»: осталось {n}%.', rep_err: 'Починка не удалась — проверь URL / ключ / модель.',
         stat_armor: 'Броня', stat_attack: 'Урон', grade_1: 'Грубое', grade_2: 'Заточенное', grade_3: 'Тонкой работы', grade_4: 'Легендарное',
         inject_defense: 'Защита ~{def}', inject_weapon: 'в руках {name} (урон {atk})', inject_unarmed: 'без оружия',
-        toast_outfit_gen: 'ИИ подбирает наряд...', toast_outfit_done: 'Наряд подобран!',
+        toast_outfit_gen: 'ИИ подбирает наряд...', toast_outfit_done: 'Наряд подобран!', toast_outfit_moved: 'В рюкзак: {list}.', discard_sure: 'Выбросить насовсем?', set_day: 'Повседневное', set_fight: 'Бой', set_sleep: 'Сон', set_new: 'Комплект {n}', set_add: 'Новый комплект', set_worn: 'Надет комплект: {name}.', set_lbl: 'КОМПЛЕКТ', set_rename: 'Название комплекта', set_del: 'Удалить комплект', set_del_sure: 'Удалить насовсем?', set_deleted: 'Комплект удалён.', set_del_noinv: 'В этом комплекте ещё есть вещи, а без модуля инвентаря их некуда убрать.', set_max: 'Не больше шести комплектов.',
         toast_outfit_err: 'Не удалось подобрать наряд — проверь URL / ключ / модель.', toast_outfit_nodesc: 'Нет описания персоны — сначала заполни описание своей Персоны.', toast_gradedrop: 'Грейд упал на ступень.',
         toast_need_name: 'Введите название предмета.',
         set_title: 'RPG Equipment (экипировка и прочность)', set_enable: 'Включить экипировку',
@@ -233,7 +303,9 @@ function saveSettings(immediate = true) {
 }
 
 function freshState() {
-    return { slots: { head: null, top: null, bottom: null, boots: null, accessory: null, weapon: null }, msgCount: 0 };
+    const s = { slots: { head: null, top: null, bottom: null, boots: null, accessory: null, weapon: null }, msgCount: 0 };
+    normalizeSets(s);   // a new chat starts with the three outfits, everyday on
+    return s;
 }
 // ---- chat ownership: this state belongs to one chat and is never written into another ----
 let currentChatId = null;   // chat the in-memory `state` belongs to
@@ -248,7 +320,111 @@ function normalizeState(s) {
     if (typeof s.msgCount !== 'number') s.msgCount = 0;
     // hardening: any stat-bearing piece keeps a concrete valid grade in storage (never blank/undefined)
     for (const sl of SLOTS) { const it = s.slots[sl]; if (it && (it.attack || it.armor)) it.grade = clampGrade(it.grade); }
+    normalizeSets(s);
     return s;
+}
+
+/* ---- OUTFITS ----
+   Several sets of clothes: everyday, combat, sleep and the player's own. The set being
+   worn keeps its things in state.slots exactly as before, so wear, repair, armour, the
+   prompt note and the bridge all keep working on what is actually on; the others wait
+   in state.wardrobe, untouched by wear, until they are put on. */
+const SET_COLORS = ['teal', 'wine', 'violet', 'amber', 'navy', 'green'];
+const SET_MAX = 6;
+function emptySlots() { return { head: null, top: null, bottom: null, boots: null, accessory: null, weapon: null }; }
+function normalizeSets(s) {
+    if (!Array.isArray(s.sets) || !s.sets.length) {
+        s.sets = [{ id: 'day', key: 'set_day', kind: 'day', color: 'teal' }, { id: 'fight', key: 'set_fight', kind: 'fight', color: 'wine' }, { id: 'sleep', key: 'set_sleep', kind: 'sleep', color: 'violet' }];
+        s.activeSet = 'day';
+    }
+    s.sets = s.sets.filter(x => x && typeof x.id === 'string' && x.id !== '__proto__' && x.id !== 'constructor' && x.id !== 'prototype').slice(0, SET_MAX);
+    s.sets.forEach(x => { if (!SET_COLORS.includes(x.color)) x.color = 'amber'; if (x.name != null) x.name = String(x.name).slice(0, 24); });
+    if (!s.sets.some(x => x.id === s.activeSet)) s.activeSet = s.sets[0].id;
+    if (!s.wardrobe || typeof s.wardrobe !== 'object' || Array.isArray(s.wardrobe)) s.wardrobe = {};
+    for (const k of Object.keys(s.wardrobe)) if (!s.sets.some(x => x.id === k) || k === s.activeSet) delete s.wardrobe[k];
+    for (const x of s.sets) if (x.id !== s.activeSet) { const w = s.wardrobe[x.id] || (s.wardrobe[x.id] = emptySlots()); for (const sl of SLOTS) if (!(sl in w)) w[sl] = null; }
+}
+function setName(x) { return x ? (x.name || t(x.key || 'set_day')) : ''; }
+function activeSetObj() { return state && state.sets ? state.sets.find(x => x.id === state.activeSet) : null; }
+function setItems(slots) { return SLOTS.map(sl => slots && slots[sl]).filter(Boolean); }
+function wearSet(id, why) {
+    if (!state || id === state.activeSet || !state.sets.some(x => x.id === id)) return;
+    if (why !== 'trial') state.preTrialSet = null;   // changed by hand: the dungeon will not change it back
+    for (const sl of SLOTS) dropWornBuff(sl);                              // what came off takes its "while worn" effects along
+    state.wardrobe[state.activeSet] = state.slots;
+    state.slots = state.wardrobe[id] || emptySlots();
+    delete state.wardrobe[id];
+    state.activeSet = id;
+    for (const sl of SLOTS) { const it = state.slots[sl]; if (it && it.buff && it.buff.name) applyWornBuff(sl, it.buff); }
+    detailSlot = null; pendingSlot = null;
+    saveState(); renderPanel(); buildInjection();
+    toastr.info(t('set_worn', { name: escapeHtml(setName(activeSetObj())) }));
+    if (settings.outfitNote) outfitNote(setName(activeSetObj()));
+}
+// a short line in the chat, so the story sees the change (the same kind of note Vendors writes)
+function outfitNote(name) {
+    try {
+        const ctx = getContext(); if (!ctx.chat) return;
+        const msg = { name: ctx.name1 || 'You', is_user: true, is_system: false, send_date: (typeof ctx.getMessageTimeStamp === 'function') ? ctx.getMessageTimeStamp() : new Date().toISOString(), mes: t('cn_outfit', { user: ctx.name1 || '', name }), extra: {} };
+        ctx.chat.push(msg);
+        if (typeof ctx.addOneMessage === 'function') ctx.addOneMessage(msg);
+        if (typeof ctx.saveChat === 'function') ctx.saveChat();
+    } catch (e) { console.error('[Equipment] outfit note failed:', e); }
+}
+/* A dungeon of the Map (window.RPG.map.trialActive) begins: the combat outfit goes on,
+   and the one worn before is remembered; it ends: that one comes back — unless the
+   player changed clothes by hand meanwhile. Off unless the setting is on. */
+function trialOutfitTick() {
+    if (!settings.enabled || !settings.trialOutfit || !state || !stateReady || !state.sets) return;
+    let on = null;
+    try { on = window.RPG && window.RPG.map && typeof window.RPG.map.trialActive === 'function' ? window.RPG.map.trialActive() : null; } catch (e) { on = null; }
+    const fight = state.sets.find(x => x.kind === 'fight');
+    if (on && !state.inTrial) {
+        state.inTrial = true;
+        if (fight && state.activeSet !== fight.id) { state.preTrialSet = state.activeSet; wearSet(fight.id, 'trial'); }
+        else saveState(false);
+    } else if (!on && state.inTrial) {
+        state.inTrial = false;
+        const back = state.preTrialSet; state.preTrialSet = null;
+        if (back && fight && state.activeSet === fight.id && state.sets.some(x => x.id === back)) wearSet(back, 'trial');
+        else saveState(false);
+    }
+}
+function addSet() {
+    if (!state) return;
+    if (state.sets.length >= SET_MAX) { toastr.warning(t('set_max')); return; }
+    let n = state.sets.length + 1; while (state.sets.some(x => x.name === t('set_new', { n }))) n++;
+    const used = state.sets.map(x => x.color);
+    const id = 's' + genId();
+    state.sets.push({ id, name: t('set_new', { n }), kind: 'custom', color: SET_COLORS.find(c => !used.includes(c)) || 'amber' });
+    state.wardrobe[id] = emptySlots();
+    wearSet(id);
+}
+function renameSet(id, name) {
+    const x = state && state.sets.find(y => y.id === id); if (!x) return;
+    const v = String(name || '').replace(/\s+/g, ' ').trim().slice(0, 24);
+    if (!v || v === setName(x)) { renderPanel(); return; }
+    x.name = v; saveState(); renderPanel(); buildInjection();
+}
+function deleteSet(id) {
+    if (!state || state.sets.length <= 1) return;
+    const slots = id === state.activeSet ? state.slots : state.wardrobe[id];
+    const things = setItems(slots);
+    const inv = invApi();
+    if (things.length && !inv) { toastr.warning(t('set_del_noinv')); return; }
+    // nothing is lost with an outfit: its things go to the backpack
+    things.forEach(it => inv.add({ name: it.name, desc: it.desc, type: it.type, dur: it.dur, max: it.max, broken: it.broken, grade: clampGrade(it.grade), armor: it.armor, attack: it.attack, buff: it.buff, patchesLeft: it.patchesLeft }));
+    if (id === state.activeSet) {
+        for (const sl of SLOTS) dropWornBuff(sl);
+        const next = state.sets.find(x => x.id !== id);
+        state.slots = state.wardrobe[next.id] || emptySlots(); delete state.wardrobe[next.id];
+        state.activeSet = next.id;
+        for (const sl of SLOTS) { const it = state.slots[sl]; if (it && it.buff && it.buff.name) applyWornBuff(sl, it.buff); }
+    } else delete state.wardrobe[id];
+    state.sets = state.sets.filter(x => x.id !== id);
+    detailSlot = null; pendingSlot = null;
+    saveState(); renderPanel(); buildInjection();
+    toastr.info(t('set_deleted') + (things.length ? ' ' + t('toast_outfit_moved', { list: things.map(x => escapeHtml(x.name)).join(', ') }) : ''));
 }
 
 function loadState(explicitId) {
@@ -271,7 +447,7 @@ function loadState(explicitId) {
         if (chat && chat.length > 1) {
             for (let i = chat.length - 1; i >= 0; i--) {
                 const cp = chat[i].extra && chat[i].extra.rpg_equipment_checkpoint;
-                if (cp && cp.slots && SLOTS.some(sl => cp.slots[sl])) {
+                if (cp && cp.slots && (SLOTS.some(sl => cp.slots[sl]) || (cp.wardrobe && Object.values(cp.wardrobe).some(w => w && SLOTS.some(sl => w[sl]))))) {
                     state = normalizeState(cloneState(cp));   // copy: never share objects with the chat file
                     restored = true;
                     break;
@@ -398,9 +574,7 @@ async function callAI(systemPrompt, userPrompt) {
             if (res.status === 429 && i === 0) { await new Promise(r => setTimeout(r, 2000)); continue; }
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const data = await res.json();
-            const content = data.choices[0].message.content.trim();
-            const m = content.match(/\{[\s\S]*\}/);
-            return JSON.parse(m ? m[0] : content);
+            return looseJson(modelAnswerText(data));
         } catch (e) { if (i === 1) throw e; }
     }
 }
@@ -672,10 +846,12 @@ function patchItem(slot) {
     const limit = Math.max(1, parseInt(settings.patchLimit) || 3);
     if (typeof it.patchesLeft !== 'number') it.patchesLeft = limit; // lazy init (covers old saves too)
     if (it.patchesLeft <= 0) { toastr.warning(t('toast_patch_none')); return; } // exhausted → do nothing
+    if (!it.broken && it.dur >= (it.max || 100)) { toastr.info(t('patch_full')); return; } // whole: a patch would only fray it
     // every patch attempt frays the garment a little: its ceiling drops
     const wear = Math.max(0, settings.patchWear || 0);
     if (wear > 0) it.max = Math.max(10, (it.max || 100) - wear);
-    if (Math.random() * 100 <= (settings.patchChance || 35)) {
+    const chance = Number.isFinite(Number(settings.patchChance)) ? Number(settings.patchChance) : 35;
+    if (chance > 0 && Math.random() * 100 <= chance) {
         const gain = Math.floor((it.max || 100) * 0.2);
         it.dur = Math.min(it.max || 100, it.dur + gain);
         it.broken = false;
@@ -767,10 +943,16 @@ Output strictly JSON: {"head":{"name":"","desc":""},"top":{"name":"","desc":""},
         ].filter(Boolean).join('\n\n');
         const res = await callAI(sys, usr);
         if (!ownsChat(myChat)) return;   // chat changed during the request
+        const moved = [];
         for (const s of SLOTS) {
             const piece = res[s];
             if (piece && aiName(piece.name) && !isNoneName(piece.name)) {
                 piece.name = aiName(piece.name);
+                const was = state.slots[s];
+                // the same piece already on: keep it as it is (its wear, repairs and grade)
+                if (was && String(was.name).trim().toLowerCase() === piece.name.trim().toLowerCase()) continue;
+                // a different piece takes the slot: the old one goes to the backpack instead of vanishing
+                if (was && !isNoneName(was.name) && invApi()) { invApi().add({ name: was.name, desc: was.desc, type: was.type, dur: was.dur, max: was.max, broken: was.broken, grade: clampGrade(was.grade), armor: was.armor, attack: was.attack, buff: was.buff, patchesLeft: was.patchesLeft }); moved.push(was.name); }
                 dropWornBuff(s);   // the replaced piece may carry a "while worn" buff — clear it,
                                    // or it would stay applied in Vitals forever (orphaned eq: tag)
                 const st = startState(false);
@@ -782,7 +964,7 @@ Output strictly JSON: {"head":{"name":"","desc":""},"top":{"name":"","desc":""},
             }
         }
         saveState(); renderPanel(); buildInjection();
-        toastr.success(t('toast_outfit_done'));
+        toastr.success(t('toast_outfit_done') + (moved.length ? ' ' + t('toast_outfit_moved', { list: moved.map(escapeHtml).join(', ') }) : ''));
     } catch (e) {
         toastr.error(t('toast_outfit_err'));
     }
@@ -868,7 +1050,9 @@ Respond strictly JSON: {"logical": true/false, "amount": <integer 0-100>, "reaso
         const good = (Math.random() * 100) <= effChance;
         // never a full repair: partial, scaled by the material's remaining condition
         const factor = (good ? 0.6 : 0.25) * (cond / 100);
-        const restore = Math.max(1, Math.round(aiAmt * factor));
+        // a smith's or a tailor's craft learned at the Vendors mends a little better
+        const craftB = (window.RPG && window.RPG.crafts && typeof window.RPG.crafts.bonus === 'function') ? (Number(window.RPG.crafts.bonus('repair')) || 0) : 0;
+        const restore = Math.max(1, Math.min(100, Math.round(aiAmt * factor * (1 + Math.max(0, Math.min(30, craftB)) / 100))));
 
         if (window.RPG && window.RPG.equipment) window.RPG.equipment.repair(slot, restore);
         else { gear.dur = Math.min(gear.max || 100, gear.dur + Math.round((gear.max || 100) * restore / 100)); if (gear.dur > 0) gear.broken = false; }
@@ -884,6 +1068,7 @@ Respond strictly JSON: {"logical": true/false, "amount": <integer 0-100>, "reaso
 function unequipToInventory(slot) {
     const it = state.slots[slot]; if (!it) return;
     const inv = invApi();
+    if (!inv) { toastr.warning(t('unequip_noinv')); return; }   // the button says "to the backpack": never destroy it instead
     dropWornBuff(slot);
     if (inv) { inv.add({ name: it.name, desc: it.desc, type: it.type, dur: it.dur, max: it.max, broken: it.broken, grade: clampGrade(it.grade), armor: it.armor, attack: it.attack, buff: it.buff, patchesLeft: it.patchesLeft }); toastr.success(t('toast_unequipped', { name: escapeHtml(it.name) })); }
     else { toastr.info(t('toast_discarded')); }
@@ -917,7 +1102,8 @@ function buildInjection() {
             if (w && w.atk > 0) extra.push(t('inject_weapon', { name: w.name, atk: w.atk }) + (w.grade ? ` [${t('grade_' + w.grade)}]` : ''));
         }
         const tail = extra.length ? ` (${extra.join('; ')})` : '';
-        text = `\n[${t('inject_wearing')} — ${parts.join('; ')}.${tail} ${t('inject_see')}.]\n`;
+        const outfit = (state.sets && state.sets.length > 1) ? ` (${setName(activeSetObj())})` : '';
+        text = `\n[${t('inject_wearing')}${outfit} — ${parts.join('; ')}.${tail} ${t('inject_see')}.]\n`;
     }
     setExtensionPrompt(PROMPT_KEY, text, injPos(), settings.injectDepth, false, extension_prompt_roles.SYSTEM);
 }
@@ -938,6 +1124,7 @@ function renderButton() {
         // extensions doing a blanket $('.rpg-modal-close').off('click').
         $(document).off('click.rpgEqClose').on('click.rpgEqClose', '#rpg-eq-modal .rpg-modal-close', () => (eqdOpened = false, $('#rpg-eq-modal').removeClass('visible')));
         window.addEventListener('resize', () => { if ($('#rpg-eq-modal').hasClass('visible')) fitDossier(); });
+        document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && $('#rpg-eq-modal').hasClass('visible') && !document.getElementById('rpg-angel')) { eqdOpened = false; $('#rpg-eq-modal').removeClass('visible'); } });
     }
     if (!settings.enabled) { $('#rpg-eq-btn').hide(); return; }
     $('#rpg-eq-btn').show();
@@ -1042,7 +1229,7 @@ function buildReport() {
         const items = inv ? inv.list() : [];
         const fromInv = (inv && items.length) ? `
             <div class="eqd-row two">
-                <select class="eqd-sel rpg-eq-from-inv"><option value="">${escapeHtml(t('pick_item'))}</option>${items.map(i => `<option value="${i.id}">${escapeHtml(i.name)}${(typeof i.dur === 'number') ? ` (${Math.round(i.dur / (i.max || 100) * 100)}%)` : ''}</option>`).join('')}</select>
+                <select class="eqd-sel rpg-eq-from-inv"><option value="">${escapeHtml(t('pick_item'))}</option>${items.map(i => `<option value="${escapeHtml(i.id)}">${escapeHtml(i.name)}${(typeof i.dur === 'number') ? ` (${Math.round(i.dur / (i.max || 100) * 100)}%)` : ''}</option>`).join('')}</select>
                 <button class="eqd-btn eqd-btn-fix rpg-eq-equip-inv" data-slot="${sl}">${escapeHtml(t('equip'))}</button>
             </div>` : '';
         const manual = editMode ? `
@@ -1072,7 +1259,7 @@ function buildReport() {
     if (editMode) {
         repairInner = `<div class="eqd-repair-h">${escapeHtml(t('gm_actions'))}</div>
             <div class="eqd-row">
-                <button class="eqd-btn eqd-btn-fix rpg-eq-unequip" data-slot="${sl}">${escapeHtml(t('unequip'))}</button>
+                <button class="eqd-btn eqd-btn-fix rpg-eq-unequip" data-slot="${sl}"${invApi() ? '' : ` disabled title="${escapeHtml(t('unequip_noinv'))}"`}>${escapeHtml(t('unequip'))}</button>
                 <button class="eqd-btn eqd-btn-patch rpg-eq-repair" data-slot="${sl}">${escapeHtml(t('repair'))}</button>
             </div>
             <div class="eqd-row two"><button class="eqd-btn eqd-btn-danger rpg-eq-discard" data-slot="${sl}">${escapeHtml(t('discard'))}</button></div>`;
@@ -1084,16 +1271,18 @@ function buildReport() {
             else {
                 const mats = invR.list();
                 mat = mats.length ? `<div class="eqd-row two">
-                    <select class="eqd-sel rpg-eq-mat"><option value="">${escapeHtml(t('pick_material'))}</option>${mats.map(i => `<option value="${i.id}">${escapeHtml(i.name)}${(typeof i.cond === 'number') ? ` (${i.cond}%)` : ''}</option>`).join('')}</select>
+                    <select class="eqd-sel rpg-eq-mat"><option value="">${escapeHtml(t('pick_material'))}</option>${mats.map(i => `<option value="${escapeHtml(i.id)}">${escapeHtml(i.name)}${(typeof i.cond === 'number') ? ` (${i.cond}%)` : ''}</option>`).join('')}</select>
                     <button class="eqd-btn eqd-btn-fix rpg-eq-dorepair" data-slot="${sl}">${escapeHtml(t('do_repair'))}</button></div>` : `<p class="eqd-desc">${escapeHtml(t('no_materials'))}</p>`;
             }
         }
         const pLimit = Math.max(1, parseInt(settings.patchLimit) || 3);
         const pLeft = (typeof it.patchesLeft === 'number') ? it.patchesLeft : pLimit;
-        const patchBtn = pLeft > 0
+        const patchBtn = !damaged
+            ? `<button class="eqd-btn eqd-btn-patch rpg-eq-patch" data-slot="${sl}" disabled title="${escapeHtml(t('patch_full'))}">${escapeHtml(t('patch'))} (${pLeft})</button>`
+            : pLeft > 0
             ? `<button class="eqd-btn eqd-btn-patch rpg-eq-patch" data-slot="${sl}">${escapeHtml(t('patch'))} (${pLeft})</button>`
             : `<button class="eqd-btn eqd-btn-patch rpg-eq-patch" data-slot="${sl}" disabled title="${escapeHtml(t('toast_patch_none'))}">${escapeHtml(t('patch'))} ✕</button>`;
-        const unequipBtn = `<button class="eqd-btn eqd-btn-ghost rpg-eq-unequip" data-slot="${sl}">${escapeHtml(t('unequip'))}</button>`;
+        const unequipBtn = `<button class="eqd-btn eqd-btn-ghost rpg-eq-unequip" data-slot="${sl}"${invR ? '' : ` disabled title="${escapeHtml(t('unequip_noinv'))}"`}>${escapeHtml(t('unequip'))}</button>`;
         repairInner = `<div class="eqd-repair-h">${escapeHtml(t('repair_with'))}</div>
             <div class="eqd-row">${patchBtn}${unequipBtn}</div>
             ${mat}`;
@@ -1110,6 +1299,26 @@ function buildReport() {
         <div class="eqd-repair">${repairInner}</div></div>`;
 }
 
+const SET_ICON = {
+    day: '<circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/>',
+    fight: '<path d="M12 3 5 6v6c0 4 3 7 7 9 4-2 7-5 7-9V6l-7-3Z"/><path d="M9 12l2 2 4-4"/>',
+    sleep: '<path d="M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5Z"/>',
+    custom: '<path d="M12 6a2 2 0 1 1 2 2c-1 .4-2 1-2 2M12 10 3 17h18l-9-7Z"/>'
+};
+function setTabsHtml() {
+    if (!state || !state.sets) return '';
+    return state.sets.map(x => {
+        const on = x.id === state.activeSet;
+        const n = setItems(on ? state.slots : state.wardrobe[x.id]).length;
+        return `<button class="eqd-set c-${x.color}${on ? ' on' : ''}" data-set="${escapeHtml(x.id)}" role="tab" aria-selected="${on}" title="${escapeHtml(setName(x))}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${SET_ICON[x.kind] || SET_ICON.custom}</svg><span class="eqd-set-n">${escapeHtml(setName(x))}</span><span class="eqd-set-c">${n}</span></button>`;
+    }).join('') + (state.sets.length < SET_MAX ? `<button class="eqd-set eqd-set-add" title="${escapeHtml(t('set_add'))}" aria-label="${escapeHtml(t('set_add'))}">+</button>` : '');
+}
+function setEditHtml() {
+    const x = activeSetObj(); if (!x) return '';
+    return `<div class="eqd-setedit"><span class="eqd-setedit-l">${escapeHtml(t('set_lbl'))}</span>
+        <input type="text" class="eqd-input eqd-setname" maxlength="24" value="${escapeHtml(setName(x))}" aria-label="${escapeHtml(t('set_rename'))}" placeholder="${escapeHtml(t('set_rename'))}">
+        ${state.sets.length > 1 ? `<button class="eqd-btn eqd-btn-danger eqd-setdel">${escapeHtml(t('set_del'))}</button>` : ''}</div>`;
+}
 function fitDossier() {
     const d = document.getElementById('rpg-eq-dossier');
     if (!d) return;
@@ -1125,7 +1334,7 @@ function fitDossier() {
     const naturalH = (d.getBoundingClientRect().height / (prev || 1)) || 720;
     const availW = Math.min(460, window.innerWidth * 0.96) - 4;
     const availH = window.innerHeight - 60;
-    const s = Math.min(1, availW / 500, availH / naturalH);
+    const s = Math.min(1, availW / 540, availH / naturalH);   // 500 of folder + the outfit tabs on its edge
     d.style.transform = 'scale(' + s + ')';
     d.dataset.scale = String(s);
     if (d.parentElement) d.parentElement.style.height = (naturalH * s) + 'px';
@@ -1156,7 +1365,7 @@ function renderPanel() {
     }
 
     body.html(`<div class="eqd-fit"><div class="eqd" id="rpg-eq-dossier">
-        <div class="eqd-tab">${escapeHtml(t('case_no'))} <b>07-СВ</b> · ${escapeHtml(who)}</div>
+        <div class="eqd-tab">${escapeHtml(t('case_no'))} <b>${escapeHtml(t('case_code'))}</b> · ${escapeHtml(who)}</div>
         <div class="eqd-folder">
             <button class="eqd-close" title="${escapeHtml(t('close'))}" aria-label="${escapeHtml(t('close'))}">✕</button>
             <div class="eqd-holes"><i></i><i></i><i></i><i></i></div>
@@ -1166,7 +1375,7 @@ function renderPanel() {
                     <button class="eqd-memo rpg-eq-auto"><span class="eqd-clip"></span>
                         <span class="eqd-lbl">${escapeHtml(t('memo_lbl'))}</span>
                         <span class="eqd-txt">${escapeHtml(t('auto_outfit'))}</span></button>
-                    <div class="eqd-toggle${editMode ? ' on' : ''}" id="eqd-edit"><span class="eqd-box"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="M5 12l4 4 10-10"/></svg></span>${escapeHtml(t('edit_mode'))}</div>
+                    ${editMode ? setEditHtml() : ''}<div class="eqd-toggle${editMode ? ' on' : ''}" id="eqd-edit"><span class="eqd-box"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="M5 12l4 4 10-10"/></svg></span>${escapeHtml(t('edit_mode'))}</div>
                 </div>
             </div>
             <div class="eqd-stage">
@@ -1174,6 +1383,7 @@ function renderPanel() {
                 <div class="eqd-subject"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4.4 3.6-7 8-7s8 2.6 8 7"/></svg><span class="eqd-subject-l">${escapeHtml(t('subject_default'))}</span></div>
                 ${photos}
             </div>
+            <div class="eqd-sets" role="tablist" aria-label="${escapeHtml(t('set_lbl'))}">${setTabsHtml()}</div>
             <div class="eqd-report" id="eqd-report"><span class="eqd-clip2"></span><span class="eqd-peek"></span>${buildReport()}</div>
         </div>
     </div></div>`);
@@ -1186,6 +1396,15 @@ function renderPanel() {
     body.find('.rpg-eq-auto').off('click').on('click', autoOutfit);
     body.find('.eqd-close').off('click').on('click', () => (eqdOpened = false, $('#rpg-eq-modal').removeClass('visible')));
     body.find('#eqd-edit').off('click').on('click', function () { editMode = !editMode; renderPanel(); });
+    body.find('.eqd-set[data-set]').off('click').on('click', function () { wearSet(this.dataset.set); });
+    body.find('.eqd-set-add').off('click').on('click', () => addSet());
+    body.find('.eqd-setname').off('change').on('change', function () { renameSet(state.activeSet, this.value); })
+        .off('keydown').on('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); this.blur(); } e.stopPropagation(); });
+    body.find('.eqd-setdel').off('click').on('click', function () {
+        const b = $(this);
+        if (!b.hasClass('sure')) { b.addClass('sure').text(t('set_del_sure')); setTimeout(() => { if (b.closest('body').length) b.removeClass('sure').text(t('set_del')); }, 3000); return; }
+        deleteSet(state.activeSet);
+    });
     body.find('.eqd-photo').off('click').on('click', function () {
         const sl = $(this).data('slot'); detailSlot = sl; pendingSlot = state.slots[sl] ? null : sl; renderPanel();
     });
@@ -1196,7 +1415,15 @@ function renderPanel() {
     body.find('.rpg-eq-repair').off('click').on('click', function () { repairItem($(this).data('slot')); });
     body.find('.rpg-eq-equip-inv').off('click').on('click', function () { const v = body.find('.rpg-eq-from-inv').val(); if (v) equipFromInventory($(this).data('slot'), v); });
     body.find('.rpg-eq-unequip').off('click').on('click', function () { unequipToInventory($(this).data('slot')); });
-    body.find('.rpg-eq-discard').off('click').on('click', function () { discardSlot($(this).data('slot')); });
+    body.find('.rpg-eq-discard').off('click').on('click', function () {
+        const b = $(this);
+        if (!b.hasClass('sure')) {   // the first click asks, the second throws it away; it calms down by itself
+            b.addClass('sure').text(t('discard_sure'));
+            setTimeout(() => { if (b.closest('body').length) b.removeClass('sure').text(t('discard')); }, 3000);
+            return;
+        }
+        discardSlot(b.data('slot'));
+    });
     body.find('.rpg-eq-save').off('click').on('click', function () {
         const name = body.find('.rpg-eq-in-name').val().trim();
         if (!name) { toastr.warning(t('toast_need_name')); return; }
@@ -1222,6 +1449,8 @@ function settingsHtml() {
         <div class="inline-drawer-content" style="display: none; padding-top: 10px;">
             <label class="checkbox_label"><input type="checkbox" id="rpg-eq-enabled"> ${t('set_enable')}</label>
             <label class="checkbox_label"><input type="checkbox" id="rpg-eq-aicheck"> ${t('set_aicheck')}</label>
+            <label class="checkbox_label"><input type="checkbox" id="rpg-eq-trialoutfit"> ${t('set_trialoutfit')}</label>
+            <label class="checkbox_label"><input type="checkbox" id="rpg-eq-outfitnote"> ${t('set_outfitnote')}</label>
             <div class="flex-container alignitemscenter flexgap5 margin-b-10" style="margin-top:8px;">
                 <label>${t('set_lang')}</label>
                 <select id="rpg-eq-lang" class="text_pole" style="width:auto;">
@@ -1314,6 +1543,8 @@ function setupUI() {
         settings.enabled = this.checked; saveSettings(); renderButton(); loadState(); buildInjection();
     });
     $('#rpg-eq-aicheck').prop('checked', settings.aiCheckEquip !== false).on('change', function () { settings.aiCheckEquip = this.checked; saveSettings(); });
+    $('#rpg-eq-trialoutfit').prop('checked', !!settings.trialOutfit).on('change', function () { settings.trialOutfit = this.checked; saveSettings(); trialOutfitTick(); });
+    $('#rpg-eq-outfitnote').prop('checked', !!settings.outfitNote).on('change', function () { settings.outfitNote = this.checked; saveSettings(); });
     $('#rpg-eq-lang').val(settings.language || 'en').on('change', function () {
         settings.language = $(this).val(); saveSettings();
         $('.rpg-eq-settings').remove();
@@ -1327,8 +1558,8 @@ function setupUI() {
     $('#rpg-eq-base').val(settings.baseUrl).on('change', function () { settings.baseUrl = $(this).val(); saveSettings(); });
     $('#rpg-eq-key').val(settings.apiKey).on('change', function () { settings.apiKey = $(this).val(); saveSettings(); });
     $('#rpg-eq-model').val(settings.model).on('change', function () { settings.model = $(this).val(); saveSettings(); });
-    $('#rpg-eq-decay-every').val(settings.decayEvery).on('change', function () { settings.decayEvery = Math.max(1, parseInt($(this).val()) || 8); saveSettings(); });
-    $('#rpg-eq-decay-amount').val(settings.decayAmount).on('change', function () { settings.decayAmount = Math.max(1, parseInt($(this).val()) || 10); saveSettings(); });
+    $('#rpg-eq-decay-every').val(settings.decayEvery).on('change', function () { settings.decayEvery = Math.max(1, parseInt($(this).val()) || defaultSettings.decayEvery); saveSettings(); });
+    $('#rpg-eq-decay-amount').val(settings.decayAmount).on('change', function () { settings.decayAmount = Math.max(1, parseInt($(this).val()) || defaultSettings.decayAmount); saveSettings(); });
     $('#rpg-eq-patch').val(settings.patchChance).on('change', function () { settings.patchChance = Math.min(100, Math.max(0, parseInt($(this).val()) || 0)); saveSettings(); });
     $('#rpg-eq-patchwear').val(settings.patchWear).on('change', function () { settings.patchWear = Math.min(100, Math.max(0, parseInt($(this).val()) || 0)); saveSettings(); });
     $('#rpg-eq-patchlimit').val(settings.patchLimit).on('change', function () { settings.patchLimit = Math.min(20, Math.max(1, parseInt($(this).val()) || 3)); saveSettings(); renderPanel(); });
@@ -1356,7 +1587,8 @@ jQuery(() => {
         state = freshState();
         setTimeout(() => { loadState(pendingChatId || getContext().chatId); editMode = false; pendingSlot = null; renderButton(); renderPanel(); buildInjection(); }, 100);
     });
-    eventSource.on(event_types.MESSAGE_RECEIVED, (id) => onBotMessage(id));
+    eventSource.on(event_types.MESSAGE_RECEIVED, (id) => { onBotMessage(id); trialOutfitTick(); });
+    setInterval(() => { try { trialOutfitTick(); } catch (e) { /* never break the page */ } }, 2000);
     if (event_types.MESSAGE_SWIPED) eventSource.on(event_types.MESSAGE_SWIPED, (id) => onSwiped(id));
     if (event_types.MESSAGE_DELETED) eventSource.on(event_types.MESSAGE_DELETED, (len) => onDeleted(len));
     ['GENERATION_STOPPED', 'GENERATION_ENDED'].forEach(k => { if (event_types[k]) eventSource.on(event_types[k], () => onGenerationDone()); });

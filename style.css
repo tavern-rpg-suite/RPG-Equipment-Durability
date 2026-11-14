@@ -23,7 +23,7 @@
 #rpg-eq-btn:hover { transform: scale(1.1); box-shadow: 0 6px 20px rgba(201,164,74,0.55); }
 
 .rpg-eq-modal {
-    position: fixed; top: 52px; left: calc(50vw - 230px); width: 460px; max-width: 96%;
+    position: fixed; top: 52px; left: max(2vw, calc(50vw - 230px)); width: 460px; max-width: 96%;   /* on a phone the centre formula went off the left edge */
     z-index: 3001; display: flex; flex-direction: column; box-sizing: border-box;
     opacity: 0; pointer-events: none; transition: opacity 0.2s ease-in-out;
     background: none; border: none; border-radius: 0; box-shadow: none; color: var(--pg-ink);
@@ -309,3 +309,44 @@
 .rpg-eq-settings .tsx-subframe > .inline-drawer-header .inline-drawer-icon { font-size: 1em; opacity: .65; }
 .rpg-eq-settings .tsx-subframe > .inline-drawer-content { padding: 0 10px 10px; }
 .rpg-eq-settings .tsx-subframe .tsx-frame { background: rgba(0, 0, 0, .08); }
+/* the second click throws it away: the button says so and lights up */
+#rpg-eq-body .eqd-btn-danger.sure { background:linear-gradient(180deg,#a82a1e,#6f160d); box-shadow:0 2px 0 #3c100d, 0 0 0 2px #e6cf86 inset; }
+
+/* ---------- OUTFITS: divider tabs on the folder's right edge, like the diary's ----------
+   The one being worn sticks out further and joins the folder; each carries a line icon,
+   its name written down the tab and how many things it holds. */
+#rpg-eq-body .eqd { margin-right:34px; }
+#rpg-eq-body .eqd-sets { position:absolute; top:64px; right:-33px; z-index:1; display:flex; flex-direction:column; gap:5px; align-items:flex-start; }
+#rpg-eq-body .eqd-set {
+    --c:#356b63; --cd:#234a44;
+    position:relative; width:30px; padding:9px 0 8px; margin:0 0 0 -4px; display:flex; flex-direction:column; align-items:center; gap:6px;
+    background:linear-gradient(90deg, var(--cd), var(--c) 40%); color:#fbf3df; border:1px solid var(--cd); border-left:none;
+    border-radius:0 9px 9px 0; cursor:pointer; font-family:"PT Mono",monospace; font-size:10px; letter-spacing:1.2px; line-height:1;
+    box-shadow:2px 2px 4px rgba(43,32,20,.28); transform:translateX(-3px);
+    transition:transform 80ms cubic-bezier(.2,.8,.3,1), filter 80ms ease-out, box-shadow 80ms ease-out;
+}
+#rpg-eq-body .eqd-set svg { width:14px; height:14px; flex:0 0 auto; }
+#rpg-eq-body .eqd-set-n { writing-mode:vertical-rl; text-transform:uppercase; max-height:118px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#rpg-eq-body .eqd-set-c { font-size:9px; min-width:15px; height:15px; border-radius:8px; display:grid; place-items:center; background:rgba(251,243,223,.22); }
+#rpg-eq-body .eqd-set:hover { transform:translateX(0); filter:brightness(1.08); }
+#rpg-eq-body .eqd-set:active { transform:translateX(1px); transition-duration:60ms; }
+#rpg-eq-body .eqd-set:focus-visible { outline:2px solid var(--gold); outline-offset:2px; }
+#rpg-eq-body .eqd-set.on { transform:translateX(3px); width:32px; box-shadow:3px 3px 6px rgba(43,32,20,.35), inset 3px 0 0 rgba(251,243,223,.25); }
+#rpg-eq-body .eqd-set.on::before { content:""; position:absolute; left:-6px; top:-1px; bottom:-1px; width:8px; background:var(--c); }
+#rpg-eq-body .eqd-set.c-teal { --c:#356b63; --cd:#234a44; }
+#rpg-eq-body .eqd-set.c-wine { --c:#8a2c23; --cd:#591a15; }
+#rpg-eq-body .eqd-set.c-violet { --c:#5e3a96; --cd:#3f2666; }
+#rpg-eq-body .eqd-set.c-amber { --c:#8a6418; --cd:#5f450f; }
+#rpg-eq-body .eqd-set.c-navy { --c:#2b4a63; --cd:#1a2e41; }
+#rpg-eq-body .eqd-set.c-green { --c:#4f7d3a; --cd:#355626; }
+#rpg-eq-body .eqd-set-add { --c:#e3d4ab; --cd:#cdbb8e; color:var(--sepia); font-size:15px; padding:5px 0 6px; background:var(--paper-3); border:1px dashed var(--sepia); border-left:none; box-shadow:none; }
+#rpg-eq-body .eqd-set-add:hover { color:var(--oxblood); }
+
+/* edit mode: the worn outfit's name and its removal */
+#rpg-eq-body .eqd-setedit { flex:1 1 100%; display:flex; align-items:center; gap:8px; margin:2px 0 -14px; }
+#rpg-eq-body .eqd-setedit-l { font-family:"PT Mono",monospace; font-size:9px; letter-spacing:2px; color:var(--oxblood); }
+#rpg-eq-body .eqd-setedit .eqd-setname { flex:1; min-width:0; margin:0; }
+#rpg-eq-body .eqd-setedit .eqd-setdel { flex:0 0 auto; }
+#rpg-eq-body .eqd-setdel.sure { background:linear-gradient(180deg,#a82a1e,#6f160d); box-shadow:0 2px 0 #3c100d, 0 0 0 2px #e6cf86 inset; }
+#rpg-eq-body .eqd.eqd-redraw .eqd-set { transition:none; }
+@media (prefers-reduced-motion: reduce) { #rpg-eq-body .eqd-set { transition:none; } }
