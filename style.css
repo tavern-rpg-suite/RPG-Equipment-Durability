@@ -369,3 +369,5 @@
 #rpg-eq-body .eqd-setdel.sure { background:linear-gradient(180deg,#a82a1e,#6f160d); box-shadow:0 2px 0 #3c100d, 0 0 0 2px #e6cf86 inset; }
 #rpg-eq-body .eqd.eqd-redraw .eqd-set { transition:none; }
 @media (prefers-reduced-motion: reduce) { #rpg-eq-body .eqd-set { transition:none; } }
+/* (1.12.5) a closed window's endless pulse rests until it is shown again */
+.rpg-eq-modal:not(.visible) *, .rpg-eq-modal:not(.visible) *::before, .rpg-eq-modal:not(.visible) *::after { animation-play-state: paused !important; }
